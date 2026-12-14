@@ -1,0 +1,105 @@
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+const endpoint='http://127.0.0.1:5290/api/kiosk'
+let requests=0
+async function check(action,body={},token='',expected=200){
+ const response=await fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json','x-mali-session':token},body:JSON.stringify({action,...body})})
+ const json=await response.json()
+ if(response.status!==expected)throw Error(action+' '+response.status+' '+json.error+' expected '+expected)
+ requests++
+ return json
+}
+const status=await check('status')
+assert.equal(status.ready,false)
+for(const action of ['start','save','history','patient','edit','list','queue'])await check(action,{},'',401)
+await check('start',{role:'patient'},'made-up',401)
+const plan={goal:3,target:90,hold:1.5}
+const intake={first:'New',last:'Person',sex:'f',age:'64',medical:'private-notes',allergy:'test',contact:'helper',emergency:'0822222222'}
+const self={intake,pin:'5480',plan}
+await check('intake',{},'',401)
+await check('register',{...self,role:'admin'},'',403)
+await check('register',{...self,id:randomUUID()},'',403)
+await check('register',{...self,intake:{...intake,age:'121'}},'',400)
+await check('register',{...self,intake:{...intake,last:''}},'',400)
+const created=await check('register',self)
+assert.match(created.hn,/^HN-\d{6}$/)
+assert.deepEqual(Object.keys(created).sort(),['hn','ok'])
+assert.equal((await check('register',self,'',400)).error,'pinused')
+await check('start',{},'',401)
+const visitor=await check('pin',{pin:self.pin})
+assert.equal(visitor.role,'patient')
+assert.equal(visitor.name,'New Person')
+assert.equal(visitor.intake,undefined)
+await check('start',{},visitor.token)
+await check('intake',{id:visitor.patient},visitor.token,403)
+await check('edit',{...self,id:visitor.patient},visitor.token,403)
+await check('logout',{},visitor.token)
+const admin={name:'QA Admin',role:'admin',username:'qa-admin',password:randomUUID()}
+if(status.setup){
+  assert.equal((await check('addStaff',admin,'',403)).error,'setup')
+  assert.equal((await check('addStaff',{...admin,setup:'wrong'},'',403)).error,'setup')
+  admin.setup='local-setup-example'
+}
+const owner=await check('addStaff',admin)
+assert.equal((await check('status')).setup,false)
+await check('start',{},owner.token,403)
+assert.equal(owner.role,'admin')
+await check('addStaff',admin,'',403)
+const staff={name:'QA Therapist',role:'pt',username:'qa-pt',password:randomUUID()}
+await check('addStaff',staff,owner.token)
+const pt=(await check('staffLogin',staff)).token
+await check('addStaff',staff,pt,403)
+const info=(await check('intake',{id:visitor.patient},pt)).record
+assert.equal(info.medical,intake.medical)
+assert.equal(info.emergency,intake.emergency)
+assert.equal(JSON.stringify(await check('list',{},pt)).includes('private-notes'),false)
+await check('start',{},pt,403)
+const patient={intake:{first:'QA',last:'Test'},plan,pin:'0246',frames:120}
+const newPatient=await check('patient',patient,pt)
+assert.equal((await check('patient',patient,pt,400)).error,'pinused')
+assert.equal((await check('patient',{...patient,hn:newPatient.hn,pin:'8834'},pt,400)).error,'hnused')
+await check('pin',{pin:'0000'},'',401)
+const a=await check('pin',{pin:patient.pin})
+assert.deepEqual(a.plan,plan)
+assert.equal(a.expiresIn,3600000)
+await check('start',{},a.token)
+await check('pin',{pin:'246'},'',400)
+await check('list',{},a.token,403)
+await check('list',{},'',401)
+const result={...plan,id:randomUUID(),mode:'manual',move:1,reps:2,duration:15,angle:0}
+await check('save',{...result,mode:'demo'},a.token,400)
+await check('save',result,a.token)
+await check('save',result,a.token)
+assert.equal((await check('history',{},a.token)).items.length,1)
+assert.equal((await check('history',{patient:newPatient.id},pt)).items[0].id,result.id)
+const alert=await check('call',{device:'QA device'})
+assert.equal((await check('queue',{},owner.token)).calls[0].id,alert.id)
+await check('respond',alert,pt)
+assert.equal((await check('checkCall',alert)).status,'seen')
+const b=await check('call',{device:'test cancel'})
+assert.equal((await check('cancel',b)).status,'cancel')
+assert.equal((await check('queue',{},pt)).calls.length,0)
+const vector=Array(128).fill(.05)
+await check('edit',{...patient,id:newPatient.id,face:vector},owner.token,403)
+await check('edit',{...patient,id:newPatient.id,face:vector,consent:true},owner.token)
+await check('history',{},a.token,401)
+await check('start',{},a.token,401)
+await check('face',{vector,confirm:Array(128).fill(.5)},'',401)
+const f=await check('face',{vector,confirm:vector})
+await check('history',{},f.token,403)
+await check('start',{},f.token)
+await check('save',{...result,id:randomUUID(),mode:'live',angle:93},f.token)
+await check('edit',{...patient,id:newPatient.id,face:null},owner.token)
+await check('face',{vector,confirm:vector},'',401)
+assert.equal((await check('status')).faces,false)
+await check('start',{},f.token,401)
+const again=await check('pin',{pin:patient.pin})
+await check('logout',{},again.token)
+await check('start',{},again.token,401)
+await check('logout',{},pt)
+await check('queue',{},pt,401)
+await check('logout',{},owner.token)
+await check('patient',patient,owner.token,401)
+for(let j=0;j<1;j++)await check('pin',{pin:'0000'},'',401)
+await check('pin',{pin:'0000'},'',429)
+console.log('OK',requests,'local checks')
